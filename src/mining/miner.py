@@ -1,114 +1,145 @@
-import subprocess
-import json
-from datetime import datetime
 import os
-import signal
-import sys
-import platform
+import re
+import shutil
+import subprocess
+import threading
+from collections import deque
+from datetime import datetime, timezone
+
+POOL_PATTERN = re.compile(r'^stratum\+(tcp|ssl|tcps)://[A-Za-z0-9.-]+:\d{1,5}$')
+WALLET_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$')
+RATE_PATTERN = re.compile(r'([\d.]+)\s*([kMG]?)(?:hash|H)/s', re.IGNORECASE)
+KILOHASHES = {'': 0.001, 'k': 1, 'm': 1000, 'g': 1_000_000}
+# cpuminer-multi installs "cpuminer"; the original cpuminer installs "minerd".
+MINER_NAMES = ('cpuminer', 'minerd')
+
+
+def _error(message):
+    return {'status': 'error', 'message': message}
+
 
 class MiningManager:
-    def __init__(self):
-        self.current_process = None
-        self.mining_status = {
-            'is_mining': False,
-            'start_time': None,
-            'hashrate': 0,
-            'shares_found': 0,
-            'pool': '',
-            'wallet': '',
-            'coin': 'DOGE'
-        }
-        self.default_pool = 'stratum+tcp://pool.systm.org:22550'
-        # Set up miner executable path
-        self.miner_path = self._get_miner_path()
+    """Runs one cpuminer process and tracks what it reports."""
 
-    def _get_miner_path(self):
-        """Get the appropriate miner executable path based on OS"""
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-        if platform.system() == 'Windows':
-            return os.path.join(base_dir, 'miners', 'cpuminer-multi', 'cpuminer-gw64-core2.exe')
-        return 'cpuminer'  # For Linux/Unix systems
+    def __init__(self, default_pool='', default_threads=2, miner_path=''):
+        self.default_pool = default_pool
+        self.default_threads = default_threads
+        self.miner_path = miner_path
+        self._lock = threading.RLock()
+        self._process = None
+        self._reset()
+
+    def _reset(self, pool='', wallet='', threads=0):
+        self._started_at = None
+        self._hashrate = 0.0
+        self._shares = 0
+        self._pool, self._wallet, self._threads = pool, wallet, threads
+        self._last_error = ''
+        self._log = deque(maxlen=20)
+
+    def _find_miner(self):
+        names = (self.miner_path,) if self.miner_path else MINER_NAMES
+        return next((path for path in map(shutil.which, names) if path), None)
+
+    def _is_running(self):
+        return self._process is not None and self._process.poll() is None
 
     def start_mining(self, config):
-        if not self.mining_status['is_mining']:
+        if not isinstance(config, dict):
+            return _error('Expected a JSON object')
+        pool = str(config.get('pool_url') or self.default_pool).strip()
+        wallet = str(config.get('wallet_address') or '').strip()
+        try:
+            threads = int(config.get('threads', self.default_threads))
+        except (TypeError, ValueError):
+            return _error('Threads must be a number')
+
+        if not wallet:
+            return _error('Wallet address is required')
+        if not WALLET_PATTERN.match(wallet):
+            return _error('Wallet address is not valid')
+        if not POOL_PATTERN.match(pool):
+            return _error('Pool URL must look like stratum+tcp://host:port')
+        cores = os.cpu_count() or 1
+        if not 1 <= threads <= cores:
+            return _error(f'Threads must be between 1 and {cores}')
+
+        with self._lock:
+            if self._is_running():
+                return _error('Mining is already running')
+            miner = self._find_miner()
+            if not miner:
+                return _error('Mining software not found. Install cpuminer or set MINER_PATH.')
+            self._reset(pool, wallet, threads)
             try:
-                pool_url = config.get('pool_url', self.default_pool)
-                wallet_address = config.get('wallet_address', '')
-                
-                if not wallet_address:
-                    return {'status': 'error', 'message': 'Wallet address is required'}
-
-                # Check if miner exists
-                if not os.path.exists(self.miner_path):
-                    return {'status': 'error', 'message': 'Mining software not found. Please install cpuminer-multi.'}
-
-                # Create cpuminer command for Dogecoin
-                command = [
-                    self.miner_path,
-                    '-a', 'scrypt',  # Algorithm for Dogecoin
-                    '-o', pool_url,
-                    '-u', wallet_address,
-                    '-p', 'x',
-                    '--threads=2'  # Adjust based on your CPU
-                ]
-
-                # Start the mining process
-                self.current_process = subprocess.Popen(
-                    command,
+                process = subprocess.Popen(
+                    [miner, '-a', 'scrypt', '-o', pool, '-u', wallet, '-p', 'x', f'--threads={threads}'],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    universal_newlines=True,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE if platform.system() == 'Windows' else 0
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors='replace',
                 )
+            except OSError as error:
+                return _error(f'Failed to start mining: {error}')
+            self._process = process
+            self._started_at = datetime.now(timezone.utc)
+        threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
+        return {'status': 'success', 'message': 'Mining started'}
 
-                self.mining_status.update({
-                    'is_mining': True,
-                    'start_time': datetime.now().isoformat(),
-                    'pool': pool_url,
-                    'wallet': wallet_address
-                })
-                return {'status': 'success', 'message': 'Dogecoin mining started successfully'}
-            except Exception as e:
-                return {'status': 'error', 'message': f'Failed to start mining: {str(e)}'}
-        return {'status': 'error', 'message': 'Mining is already running'}
+    def _read_output(self, process):
+        for line in process.stdout:
+            self._parse_line(line.strip())
+        code = process.wait()
+        with self._lock:
+            # stop_mining clears _process first, so this only sees unexpected exits.
+            if self._process is process:
+                last_line = self._log[-1] if self._log else 'no output'
+                self._last_error = f'Miner exited with code {code}: {last_line}'
+                self._process = None
+
+    def _parse_line(self, line):
+        if not line:
+            return
+        with self._lock:
+            self._log.append(line)
+            lowered = line.lower()
+            accepted = 'accepted' in lowered
+            if accepted:
+                self._shares += 1
+            # Other lines report one thread only, so they would understate the rate.
+            if accepted or 'total' in lowered:
+                match = RATE_PATTERN.search(line)
+                if match:
+                    self._hashrate = float(match[1]) * KILOHASHES[match[2].lower()]
 
     def stop_mining(self):
-        if self.mining_status['is_mining']:
-            try:
-                if self.current_process:
-                    if platform.system() == 'Windows':
-                        # On Windows, we need to use taskkill to terminate the process tree
-                        subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.current_process.pid)])
-                    else:
-                        os.kill(self.current_process.pid, signal.SIGTERM)
-                    self.current_process = None
-                
-                self.mining_status.update({
-                    'is_mining': False,
-                    'start_time': None,
-                    'hashrate': 0,
-                    'shares_found': 0
-                })
-                return {'status': 'success', 'message': 'Mining stopped successfully'}
-            except Exception as e:
-                return {'status': 'error', 'message': f'Failed to stop mining: {str(e)}'}
-        return {'status': 'error', 'message': 'Mining is not running'}
+        with self._lock:
+            process, running = self._process, self._is_running()
+            self._process = None
+            self._hashrate = 0.0
+        if not running:
+            return _error('Mining is not running')
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return {'status': 'success', 'message': 'Mining stopped'}
 
     def get_status(self):
-        if self.current_process and self.mining_status['is_mining']:
-            # Update hashrate and shares from miner output if available
-            try:
-                output = self.current_process.stdout.readline()
-                if 'accepted' in output.lower():
-                    self.mining_status['shares_found'] += 1
-                if 'mh/s' in output.lower():
-                    # Extract hashrate from miner output
-                    for part in output.split():
-                        if 'mh/s' in part.lower():
-                            try:
-                                self.mining_status['hashrate'] = float(part.split('mh')[0])
-                            except ValueError:
-                                pass
-            except:
-                pass
-        return self.mining_status
+        with self._lock:
+            running = self._is_running()
+            uptime = (datetime.now(timezone.utc) - self._started_at).total_seconds() if running else 0
+            return {
+                'is_mining': running,
+                'uptime': int(uptime),
+                'hashrate_khs': round(self._hashrate, 2) if running else 0,
+                'shares_found': self._shares,
+                'pool': self._pool,
+                'wallet': self._wallet,
+                'threads': self._threads,
+                'error': self._last_error,
+                'coin': 'DOGE',
+            }

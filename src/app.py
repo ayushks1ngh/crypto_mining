@@ -1,41 +1,41 @@
-from flask import Flask, render_template, jsonify, request
-from flask_login import LoginManager
-from web.routes import web_bp
-from web.auth import auth_manager, User
-from mining.miner import MiningManager
-from monitoring.system_monitor import SystemMonitor
-from config.settings import load_config
 import os
 
-app = Flask(__name__, 
-    template_folder=os.path.join(os.path.dirname(__file__), 'web/templates'))
-    
-# Load configuration
-config = load_config()
-app.config.update(config)
+from flask import Flask
+from flask_login import LoginManager
 
-# Initialize login manager
-login_manager = LoginManager()
-login_manager.init_app(app)
-login_manager.login_view = 'web.login'
+from config.settings import load_config
+from mining.miner import MiningManager
+from monitoring.system_monitor import SystemMonitor
+from web.auth import AuthManager
+from web.routes import web_bp
 
-@login_manager.user_loader
-def load_user(user_id):
-    return User(user_id)
 
-# Register blueprints
-app.register_blueprint(web_bp)
+def create_app(overrides=None):
+    app = Flask(
+        __name__,
+        template_folder=os.path.join(os.path.dirname(__file__), 'web', 'templates'),
+    )
+    app.config.update(load_config())
+    app.config.update(overrides or {})
 
-# Initialize components
-mining_manager = MiningManager()
-system_monitor = SystemMonitor()
+    auth = AuthManager(app.config['USERS_FILE'])
+    app.extensions['auth'] = auth
+    app.extensions['miner'] = MiningManager(
+        default_pool=app.config['DEFAULT_MINING_POOL'],
+        default_threads=app.config['DEFAULT_THREADS'],
+        miner_path=app.config['MINER_PATH'],
+    )
+    app.extensions['monitor'] = SystemMonitor()
 
-@app.route('/api/status')
-def get_status():
-    return jsonify({
-        'system': system_monitor.get_stats(),
-        'mining': mining_manager.get_status()
-    })
+    login_manager = LoginManager()
+    login_manager.login_view = 'web.login'
+    login_manager.user_loader(auth.get_user)
+    login_manager.init_app(app)
+
+    app.register_blueprint(web_bp)
+    return app
+
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, ssl_context='adhoc')
+    app = create_app()
+    app.run(host=app.config['HOST'], port=app.config['PORT'], ssl_context='adhoc')

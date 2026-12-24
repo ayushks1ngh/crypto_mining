@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 
 {% block content %}
+<div id="notice" class="alert alert-danger d-none" role="alert"></div>
 <div class="row">
     <div class="col-md-6">
         <div class="card">
@@ -10,21 +11,16 @@
             <div class="card-body">
                 <div class="mb-3">
                     <label for="poolUrl" class="form-label">Mining Pool URL</label>
-                    <input type="text" class="form-control" id="poolUrl" value="stratum+tcp://pool.systm.org:22550">
-                    <small class="text-muted">Default: pool.systm.org:22550 (Dogecoin Pool)</small>
+                    <input type="text" class="form-control" id="poolUrl" value="{{ config.DEFAULT_MINING_POOL }}">
                 </div>
                 <div class="mb-3">
                     <label for="walletAddress" class="form-label">Dogecoin Wallet Address</label>
-                    <input type="text" class="form-control" id="walletAddress" placeholder="D...">
+                    <input type="text" class="form-control" id="walletAddress" placeholder="D..." value="{{ config.DEFAULT_WALLET }}">
                     <small class="text-muted">Enter your Dogecoin (DOGE) wallet address</small>
                 </div>
                 <div class="mb-3">
                     <label for="threads" class="form-label">Mining Threads</label>
-                    <select class="form-control" id="threads">
-                        <option value="1">1 (Low Power)</option>
-                        <option value="2" selected>2 (Recommended)</option>
-                        <option value="3">3 (High Performance)</option>
-                    </select>
+                    <input type="number" class="form-control" id="threads" min="1" value="{{ config.DEFAULT_THREADS }}">
                 </div>
                 <button id="startMining" class="btn btn-success">Start Mining DOGE</button>
                 <button id="stopMining" class="btn btn-danger">Stop Mining</button>
@@ -52,7 +48,7 @@
                     </div>
                     <div class="col-6 mt-3">
                         <h6>Hash Rate</h6>
-                        <div id="hashRate">0 MH/s</div>
+                        <div id="hashRate">0 kH/s</div>
                     </div>
                     <div class="col-12 mt-3">
                         <h6>Shares Found</h6>
@@ -78,88 +74,67 @@
 
 {% block scripts %}
 <script>
-let startTime = null;
+const element = id => document.getElementById(id);
+const temperatureWarning = {{ config.TEMPERATURE_WARNING }};
 
-function updateUptime() {
-    if (startTime) {
-        const now = new Date();
-        const diff = Math.floor((now - startTime) / 1000);
-        const minutes = Math.floor(diff / 60);
-        const seconds = diff % 60;
-        document.getElementById('uptime').textContent = `${minutes}m ${seconds}s`;
+function showError(message) {
+    element('notice').textContent = message;
+    element('notice').classList.toggle('d-none', !message);
+}
+
+async function request(url, options) {
+    const response = await fetch(url, options);
+    if (response.redirected) {
+        location.href = '/login';
+        throw new Error('Please log in again');
+    }
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || 'Request failed');
+    return data;
+}
+
+async function updateStats() {
+    try {
+        const { system, mining } = await request('/api/status');
+        element('cpuUsage').textContent = `${system.cpu_usage}%`;
+        element('memoryUsage').textContent = `${system.memory_usage}%`;
+        element('temperature').textContent = system.temperature === null ? 'No sensor' : `${system.temperature}°C`;
+        element('temperature').classList.toggle('text-danger', system.temperature >= temperatureWarning);
+        element('hashRate').textContent = `${mining.hashrate_khs} kH/s`;
+        element('sharesFound').textContent = mining.shares_found;
+        element('uptime').textContent = `${Math.floor(mining.uptime / 60)}m ${mining.uptime % 60}s`;
+        element('miningStatus').textContent = mining.is_mining ? 'Mining' : 'Stopped';
+        element('miningStatus').className = `badge ${mining.is_mining ? 'bg-success' : 'bg-secondary'}`;
+        element('startMining').disabled = mining.is_mining;
+        element('stopMining').disabled = !mining.is_mining;
+        if (mining.error) showError(mining.error);
+    } catch (error) {
+        showError(error.message);
     }
 }
 
-function updateStats() {
-    fetch('/api/status')
-        .then(response => response.json())
-        .then(data => {
-            document.getElementById('cpuUsage').textContent = data.system.cpu_usage + '%';
-            document.getElementById('memoryUsage').textContent = data.system.memory_usage + '%';
-            document.getElementById('temperature').textContent = data.system.temperature + '°C';
-            document.getElementById('hashRate').textContent = data.mining.hashrate + ' MH/s';
-            document.getElementById('sharesFound').textContent = data.mining.shares_found;
-            
-            const statusBadge = document.getElementById('miningStatus');
-            if (data.mining.is_mining) {
-                statusBadge.textContent = 'Mining';
-                statusBadge.className = 'badge bg-success';
-                if (!startTime) {
-                    startTime = new Date();
-                }
-            } else {
-                statusBadge.textContent = 'Stopped';
-                statusBadge.className = 'badge bg-secondary';
-                startTime = null;
-            }
+async function act(url, body) {
+    showError('');
+    try {
+        await request(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
         });
+        await updateStats();
+    } catch (error) {
+        showError(error.message);
+    }
 }
 
-document.getElementById('startMining').addEventListener('click', () => {
-    const config = {
-        pool_url: document.getElementById('poolUrl').value,
-        wallet_address: document.getElementById('walletAddress').value,
-        threads: document.getElementById('threads').value
-    };
-    
-    if (!config.wallet_address) {
-        alert('Please enter your Dogecoin wallet address');
-        return;
-    }
-    
-    fetch('/api/start', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(config)
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.status === 'error') {
-            alert(data.message);
-        } else {
-            startTime = new Date();
-        }
-    });
-});
-
-document.getElementById('stopMining').addEventListener('click', () => {
-    fetch('/api/stop', {
-        method: 'POST'
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.status === 'error') {
-            alert(data.message);
-        } else {
-            startTime = null;
-        }
-    });
-});
+element('startMining').addEventListener('click', () => act('/api/start', {
+    pool_url: element('poolUrl').value,
+    wallet_address: element('walletAddress').value,
+    threads: element('threads').value,
+}));
+element('stopMining').addEventListener('click', () => act('/api/stop', {}));
 
 setInterval(updateStats, 5000);
-setInterval(updateUptime, 1000);
 updateStats();
 </script>
 {% endblock %}
