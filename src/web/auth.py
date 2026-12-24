@@ -2,6 +2,7 @@ from flask_login import UserMixin
 from werkzeug.security import generate_password_hash, check_password_hash
 import json
 import os
+import secrets
 # test
 class User(UserMixin):
     def __init__(self, username):
@@ -16,7 +17,11 @@ class AuthManager:
     def _ensure_config_exists(self):
         if not os.path.exists(self.config_path):
             os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-            self._save_users({'admin': generate_password_hash('admin')})
+            password = os.environ.get('ADMIN_PASSWORD')
+            if not password:
+                password = secrets.token_urlsafe(12)
+                print(f'Created user "admin" with password: {password}')
+            self._save_users({'admin': generate_password_hash(password)})
 
     def _load_users(self):
         try:
