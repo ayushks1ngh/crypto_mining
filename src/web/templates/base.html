@@ -11,7 +11,11 @@
         <div class="container">
             <a class="navbar-brand" href="/">Crypto Mining Assistant</a>
             <div class="navbar-nav">
-                <a class="nav-link" href="/dashboard">Dashboard</a>
+                {% if current_user.is_authenticated %}
+                <a class="nav-link" href="{{ url_for('web.dashboard') }}">Dashboard</a>
+                <a class="nav-link" href="{{ url_for('web.password') }}">Password</a>
+                <form method="POST" action="{{ url_for('web.logout') }}"><button class="nav-link btn btn-link">Log out</button></form>
+                {% endif %}
             </div>
         </div>
     </nav>

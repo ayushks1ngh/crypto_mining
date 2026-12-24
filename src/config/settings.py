@@ -1,35 +1,30 @@
 import os
+import secrets
 from datetime import timedelta
+from pathlib import Path
 
-# Flask Application Settings
-SECRET_KEY = os.environ.get('SECRET_KEY', 'your-secret-key-here')
-DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
+from dotenv import load_dotenv
 
-# Mining Settings
-DEFAULT_MINING_POOL = os.environ.get('DEFAULT_MINING_POOL', 'stratum+tcp://pool.systm.org:22550')  # Dogecoin pool
-DEFAULT_WALLET = os.environ.get('DEFAULT_WALLET', '')
-MINING_ALGORITHM = 'scrypt'  # Dogecoin uses scrypt algorithm
-DEFAULT_THREADS = int(os.environ.get('DEFAULT_THREADS', '2'))
-MINING_COIN = 'DOGE'
+ROOT = Path(__file__).resolve().parents[2]
 
-# System Monitoring Settings
-MONITORING_INTERVAL = int(os.environ.get('MONITORING_INTERVAL', '5'))  # seconds
-TEMPERATURE_WARNING = int(os.environ.get('TEMPERATURE_WARNING', '70'))  # Celsius
-
-# Security Settings
-SESSION_COOKIE_SECURE = True
-PERMANENT_SESSION_LIFETIME = timedelta(hours=24)
 
 def load_config():
-    """Load configuration from environment variables"""
+    """Load configuration from the environment (and an optional .env file)."""
+    load_dotenv(ROOT / '.env')
+    env = os.environ.get
     return {
-        'SECRET_KEY': SECRET_KEY,
-        'DEBUG': DEBUG,
-        'DEFAULT_MINING_POOL': DEFAULT_MINING_POOL,
-        'DEFAULT_WALLET': DEFAULT_WALLET,
-        'MINING_ALGORITHM': MINING_ALGORITHM,
-        'DEFAULT_THREADS': DEFAULT_THREADS,
-        'MINING_COIN': MINING_COIN,
-        'MONITORING_INTERVAL': MONITORING_INTERVAL,
-        'TEMPERATURE_WARNING': TEMPERATURE_WARNING
+        # Without SECRET_KEY a random key is used, so logins end on restart.
+        'SECRET_KEY': env('SECRET_KEY') or secrets.token_hex(32),
+        'HOST': env('HOST', '0.0.0.0'),
+        'PORT': int(env('PORT', '5000')),
+        'USERS_FILE': env('USERS_FILE', str(ROOT / 'config' / 'users.json')),
+        'MINER_PATH': env('MINER_PATH', ''),
+        'DEFAULT_MINING_POOL': env('DEFAULT_MINING_POOL', 'stratum+tcp://pool.systm.org:22550'),
+        'DEFAULT_WALLET': env('DEFAULT_WALLET', ''),
+        'DEFAULT_THREADS': int(env('DEFAULT_THREADS', '2')),
+        'TEMPERATURE_WARNING': int(env('TEMPERATURE_WARNING', '70')),
+        'SESSION_COOKIE_SECURE': True,
+        'SESSION_COOKIE_HTTPONLY': True,
+        'SESSION_COOKIE_SAMESITE': 'Strict',
+        'PERMANENT_SESSION_LIFETIME': timedelta(hours=24),
     }
